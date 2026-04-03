@@ -1,0 +1,93 @@
+data_source:
+  minio:
+    #endpoint: "172.16.50.167:9000"
+    endpoint: "192.168.1.210:9000"
+    access_key: "admin"
+    secret_key: "password123"
+    secure: false
+    bucket_name: "exam"
+  method: "minio"  #"folder" or "minio"
+
+task_history:
+  file_path: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/chinese_essay/hu_task_history.json"
+
+paths:
+  output_path_begin: "/data/weidu_new/code_25/liankao"
+
+api_endpoints:
+  det_url: "http://192.168.1.210:6000/detect/"
+  cls_url: "http://192.168.1.210:7000/classify/"
+  posformer_url: "http://192.168.1.210:4000/predict"
+  essay_url: "http://192.168.1.159:8011/ocr_then_grade"
+  ocr_url: "http://192.168.1.212:10020/v1/chat/completions"
+  grade_1_url: "http://192.168.1.212:9401/v1/chat/completions" 
+  grade_2_url: "http://192.168.1.212:9402/v1/chat/completions"
+  # external_callback_url: ""
+  # result_callback_url: ""
+  external_callback_url: "http://192.168.1.210:8090/api/model/state"
+  result_callback_url: "http://192.168.1.210:8090/api/model/result"
+
+model_paths:
+  host:
+    det_model: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/语文2.pt" #"/home/aixz/data/models/ai_check_models/model_det/hu_best_0811.pt"
+    rec_model: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/weights/our_englishhand/model.onnx"
+    save_image: '/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/process_image'
+    rec_vocab: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/weights/our_englishhand/vocab.txt"
+    mid_res_save: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/det_result"
+    temp_json_dir: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/tmp"
+
+# device:
+#   detect_device: "cuda:2"
+#   clc_device: "cuda:2"
+#   posformer_device: [2]
+
+# ocr_model_small:
+#   qwen_model:
+#     qwen_api_url: "http://192.168.1.210:9008/v1/chat/completions"
+#     qwen_prompt: "请作为OCR（光学字符识别）专家，识别并提取图片中的手写体和印刷体文字。只需专注于识别和转录文字，不要进行额外的解释或推理，只输出识别结果"
+#   kimi_model:
+#     kimi_api_url: "http://192.168.1.210:9009/v1/chat/completions"
+#     kimi_prompt: "你是一个专业的LaTeX公式识别专家，任务是精准识别图片中横线上的LaTeX公式和手写中文。需要去除涂改,确保手写公式和手写中文完整且准确，如果为横线上无内容，只返回空字符串，只保留并返回纯净的手写公式和手写中文。返回手写公式或手写中文返回在两个$符号之间,例如'$x^{2}+y^{2}=1$'"
+
+# ocr_model_big:
+#   judge_model:
+#     judge_api_url: "http://192.168.1.210:9009/v1/chat/completions"
+#     judge_prompt: "" #"给定参考答案列表[{answer_str}]，完成答案比对判断任务。要求：识别图片中的数学公式或中文，图片中的内容与参考答案列表逐个比对，判断图片中的内容是否与参考答案列表中的至少一个相等或表示相同的数学含义，如果至少一个相等或表示相同的数学含义则返回'是'，如果没有一个相等或没有一个表示相同的数学含义，则返回'否'。限定返回结果只要'是'或'否'的一个值，不包含其他内容？"
+#   kimi_model:
+#     kimi_api_url: "http://192.168.1.210:9009/v1/chat/completions"
+#     kimi_prompt: "你是一个专业的LaTeX公式识别专家，任务是精准识别图片中横线上的LaTeX公式和手写中文。需要去除涂改,确保手写公式和手写中文完整且准确，如果为横线上无内容，只返回空字符串，只保留并返回纯净的手写公式和手写中文。返回手写公式或手写中文返回在两个$符号之间,例如'$x^{2}+y^{2}=1$'"
+#   qwen_model:
+#     qwen_api_url: "http://192.168.1.210:9008/v1/chat/completions"
+#     qwen_prompt: "请作为OCR（光学字符识别）专家，识别并提取图片中的手写体和印刷体文字。只需专注于识别和转录文字，不要进行额外的解释或推理，只输出识别结果"
+#   dots_model:
+#     dots_api_url: "http://192.168.1.210:8000/v1/chat/completions"
+   
+# answer_compare_model:
+#   answer_compare_url: "http://192.168.1.210:9006/v1/chat/completions"
+
+# is_sample: False
+
+# judge:
+#   jud_dectect: 1
+#   jud_cls: 1
+#   jud_boxprocess: 1
+#   jud_posformer_data: 1
+#   jud_posformer: 1
+#   jud_small_qwen_kimi: 1
+#   jud_middle_merge: 1
+#   jud_ocr_big: 1
+#   jud_answer_aug: 1
+#   jud_markreason: 1
+#   jud_large_dots: 1
+
+# # judge:
+#   jud_dectect: 0
+#   jud_cls: 0
+#   jud_boxprocess: 0
+#   jud_posformer_data: 0
+#   jud_posformer: 0
+#   jud_small_qwen_kimi: 0
+#   jud_middle_merge: 0
+#   jud_answer_aug: 0
+#   jud_ocr_big: 0
+#   jud_markend: 0

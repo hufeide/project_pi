@@ -1,0 +1,931 @@
+"""
+多 Agent 协作作文评分系统
+架构：专家圆桌会议 + 主考官决策模式
+"""
+
+import json
+import base64
+from typing import Dict, List, Optional, TypedDict, Union
+from dataclasses import dataclass
+from pathlib import Path
+import asyncio
+import httpx
+
+
+class ScoringReport(TypedDict):
+    """评分报告结构"""
+    score: float
+    max_score: float
+    comments: str
+    key_points: List[str]
+    agent_name: str
+
+
+class FinalReport(TypedDict):
+    """最终评分报告"""
+    final_score: float
+    max_score: float
+    content_score: float
+    structure_score: float
+    expression_score: float
+    adjustment_reason: str
+    final_comments: str
+    detailed_reports: Dict[str, ScoringReport]
+
+
+@dataclass
+class EssayPrompt:
+    """作文题目"""
+    title: str
+    requirements: str
+    word_limit: Optional[int] = None
+
+
+class OCRResult(TypedDict):
+    """OCR 识别结果"""
+    text: str
+    confidence: Optional[float]
+    error: Optional[str]
+
+
+class OCRAgent:
+    """OCR 识别 Agent - 用于识别手写作文图片"""
+    
+    def __init__(self, vllm_url: str, model: str = "default-ocr-model"):
+        self.vllm_url = vllm_url
+        self.model = model
+        self.name = "OCR识别专家"
+        self.ocr_timeout = 20
+        
+    def get_ocr_prompt(self) -> str:
+        """获取 OCR 识别的 Prompt"""
+        return """请仔细识别图片中的手写作文内容。
+
+# 识别要求
+1. 准确识别所有文字，包括标题、正文、标点符号
+2. 保持原文的段落结构和换行
+3. 对于难以辨认的字，用 [?] 标记
+4. 如果有涂改或删除的内容，忽略不识别
+5. 保持原文的书写顺序
+
+# 输出格式
+直接输出识别的文本内容，不要添加任何说明或注释。
+"""
+    
+    def _encode_image(self, image_path: str) -> str:
+        """将图片编码为 base64"""
+        with open(image_path, "rb") as image_file:
+            return base64.b64encode(image_file.read()).decode('utf-8')
+    
+    async def recognize_from_file(self, image_path: str) -> OCRResult:
+        """从图片文件识别作文"""
+        try:
+            image_b64 = self._encode_image(image_path)
+            return await self.recognize_from_base64(image_b64)
+        except Exception as e:
+            return {
+                "text": "",
+                "confidence": None,
+                "error": f"图片加载失败: {str(e)}"
+            }
+    
+    async def recognize_from_base64(self, image_b64: str) -> OCRResult:
+        """从 base64 编码的图片识别作文"""
+        try:
+            # 构建请求内容
+            contents = [
+                {"type": "text", "text": self.get_ocr_prompt()},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}
+                }
+            ]
+            
+            # 构建请求 payload
+            payload: Dict[str, any] = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": contents}],
+                "max_new_tokens": 4096,
+                "temperature": 0.3,
+                "top_k": 15,
+                "top_p": 0.95,
+                "num_beams": 3
+            }
+            # import requests
+            # API_KEY = ""
+            # headers = {
+            #     "Content-Type": "application/json",
+            #     "Authorization": f"Bearer {API_KEY}" # 某些 API 使用 Header 授权
+            # }
+            
+            # response = requests.post(self.vllm_url, headers=headers, json=payload)
+            
+            # 发送请求
+            timeout_config = httpx.Timeout(self.ocr_timeout, connect=5.0)
+            async with httpx.AsyncClient(timeout=timeout_config) as client:
+                resp = await client.post(self.vllm_url, json=payload)
+                resp.raise_for_status()
+                
+                result = resp.json()
+                
+                # 提取识别文本
+                if "choices" in result and len(result["choices"]) > 0:
+                    text = result["choices"][0]["message"]["content"]
+                    return {
+                        "text": text.strip(),
+                        "confidence": None,  # 如果 API 返回置信度，可以在这里提取
+                        "error": None
+                    }
+                else:
+                    return {
+                        "text": "",
+                        "confidence": None,
+                        "error": "OCR 返回结果格式错误"
+                    }
+                    
+        except httpx.TimeoutException:
+            return {
+                "text": "",
+                "confidence": None,
+                "error": f"OCR 识别超时（{self.ocr_timeout}秒）"
+            }
+        except httpx.HTTPStatusError as e:
+            return {
+                "text": "",
+                "confidence": None,
+                "error": f"OCR API 错误: {e.response.status_code}"
+            }
+        except Exception as e:
+            return {
+                "text": "",
+                "confidence": None,
+                "error": f"OCR 识别失败: {str(e)}"
+            }
+    
+    async def recognize_from_multiple_images(self, image_paths: List[str]) -> OCRResult:
+        """识别多页作文（多张图片）"""
+        results = []
+        errors = []
+        
+        for i, image_path in enumerate(image_paths):
+            print(f"  📄 识别第 {i+1}/{len(image_paths)} 页...")
+            result = await self.recognize_from_file(image_path)
+            
+            if result["error"]:
+                errors.append(f"第{i+1}页: {result['error']}")
+            else:
+                results.append(result["text"])
+        
+        # 合并所有页面的文本
+        combined_text = "\n\n".join(results)
+        
+        return {
+            "text": combined_text,
+            "confidence": None,
+            "error": "; ".join(errors) if errors else None
+        }
+
+
+class ContentAgent:
+    """内容与立意专家 Agent"""
+    
+    def __init__(self, llm_client):
+        self.llm_client = llm_client
+        self.name = "内容与立意专家"
+        self.max_score = 24
+        
+    def get_system_prompt(self) -> str:
+        return """# Role
+你是一位资深的语文教育专家，专注于作文内容与立意评估。
+
+# 职责
+你只负责评估作文的内容质量，忽略错别字、语病和文采问题。
+
+# 评分维度（满分24分）
+1. **主题切合度**（0-8分）：是否紧扣题目要求，有无跑题
+2. **立意深度**（0-8分）：思想是否深刻，见解是否独到
+3. **素材质量**（0-8分）：事例是否恰当，论据是否充分
+
+# 评分标准
+- 22-24分：立意深刻新颖，紧扣主题，素材典型充实
+- 18-21分：立意明确，切合题意，素材较充实
+- 14-17分：立意基本明确，基本切题，素材一般
+- 10-13分：立意不够明确，偏离题意，素材单薄
+- 0-9分：严重跑题或立意不当
+
+# 一票否决
+- 如果作文**严重跑题**或**三观不正**，必须在评语中明确标注"【一票否决】"
+
+# Output Format (JSON)
+{
+    "score": 0,
+    "max_score": 24,
+    "comments": "整体评价...",
+    "key_points": ["要点1", "要点2"],
+    "agent_name": "内容与立意专家"
+}
+"""
+    
+    async def evaluate(self, essay_text: str, prompt: EssayPrompt) -> ScoringReport:
+        """评估作文内容"""
+        user_message = f"""# 作文题目
+{prompt.title}
+
+# 题目要求
+{prompt.requirements}
+
+# 学生作文
+{essay_text}
+
+请严格按照你的职责，只评估内容与立意，输出 JSON 格式的评分报告。
+"""
+        
+        response = await self._call_llm(user_message)
+        return self._parse_response(response)
+    
+    async def _call_llm(self, message: str) -> str:
+        """调用 LLM（需要根据实际 LLM 客户端实现）"""
+        # 这里需要替换为实际的 LLM 调用
+        # 示例：response = await self.llm_client.chat(system=self.get_system_prompt(), user=message)
+        raise NotImplementedError("需要实现 LLM 调用逻辑")
+    
+    def _parse_response(self, response: str) -> ScoringReport:
+        """解析 LLM 响应"""
+        json_string = response
+        try:
+            return json.loads(json_string)
+        except json.JSONDecodeError as e:
+            try:
+                if json_string.strip().startswith("```json"):
+                    json_string = json_string.strip().strip("```json").strip("```")
+                    score_data = json.loads(json_string)
+                    # print("✅ JSON 解析成功（清理 Markdown 后）！")
+                    return score_data
+                # 如果是纯文本，尝试查找第一个和最后一个大括号
+                start = json_string.find('{')
+                end = json_string.rfind('}')
+                if start != -1 and end != -1:
+                    cleaned_string = json_string[start:end+1]
+                    score_data = json.loads(cleaned_string)
+                    print("✅ JSON 解析成功（清理多余文本后）！")
+                    return score_data
+            except json.JSONDecodeError:
+                # 如果解析失败，返回默认结构
+                return {
+                    "score": 0,
+                    "max_score": self.max_score,
+                    "comments": "解析失败",
+                    "key_points": [],
+                    "agent_name": self.name
+                }
+
+
+class LogicAgent:
+    """逻辑与结构专家 Agent"""
+    
+    def __init__(self, llm_client):
+        self.llm_client = llm_client
+        self.name = "逻辑与结构专家"
+        self.max_score = 18
+        
+    def get_system_prompt(self) -> str:
+        return """# Role
+你是一位资深的语文教育专家，专注于作文逻辑与结构评估。
+
+# 职责
+你只负责评估作文的结构框架和逻辑关系，不关注内容深度和语言表达。
+
+# 评分维度（满分18分）
+1. **结构完整性**（0-6分）：开头、主体、结尾是否完整，段落划分是否合理
+2. **逻辑严密性**（0-6分）：论证是否严密，推理是否合理
+3. **衔接连贯性**（0-6分）：段落间过渡是否自然，前后是否呼应
+
+# 评分标准
+- 16-18分：结构严谨，逻辑清晰，衔接自然流畅
+- 13-15分：结构完整，逻辑较清晰，衔接较好
+- 10-12分：结构基本完整，逻辑基本清楚
+- 6-9分：结构不够完整，逻辑混乱
+- 0-5分：结构严重缺失，逻辑不通
+
+# 关键问题标注
+- 如果发现**逻辑严重混乱**或**结构严重缺失**，请在评语中明确指出
+
+# Output Format (JSON)
+{
+    "score": 0,
+    "max_score": 18,
+    "comments": "整体评价...",
+    "key_points": ["要点1", "要点2"],
+    "agent_name": "逻辑与结构专家"
+}
+"""
+    
+    async def evaluate(self, essay_text: str, prompt: EssayPrompt) -> ScoringReport:
+        """评估作文结构"""
+        user_message = f"""# 作文题目
+{prompt.title}
+
+# 学生作文
+{essay_text}
+
+请严格按照你的职责，只评估逻辑与结构，输出 JSON 格式的评分报告。
+"""
+        
+        response = await self._call_llm(user_message)
+        return self._parse_response(response)
+    
+    async def _call_llm(self, message: str) -> str:
+        raise NotImplementedError("需要实现 LLM 调用逻辑")
+    
+    def _parse_response(self, response: str) -> ScoringReport:
+        try:
+            return json.loads(response)
+        except json.JSONDecodeError:
+            return {
+                "score": 0,
+                "max_score": self.max_score,
+                "comments": "解析失败",
+                "key_points": [],
+                "agent_name": self.name
+            }
+
+
+class ExpressionAgent:
+    """语言与文采专家 Agent"""
+    
+    def __init__(self, llm_client):
+        self.llm_client = llm_client
+        self.name = "语言与文采专家"
+        self.max_score = 18
+        
+    def get_system_prompt(self) -> str:
+        return """# Role
+你是一位资深的语文教育专家，专注于作文语言表达评估。
+
+# 职责
+你只负责评估作文的语言质量，不关注内容深度和逻辑结构。
+
+# 评分维度（满分18分）
+1. **语言规范性**（0-6分）：错别字、标点、语病情况
+2. **词汇丰富度**（0-6分）：用词是否准确、生动、多样
+3. **文采修辞**（0-6分）：修辞手法、句式变化、语言美感
+
+# 评分标准
+- 16-18分：语言流畅优美，词汇丰富，修辞得当，无明显错误
+- 13-15分：语言通顺，用词较准确，有一定文采
+- 10-12分：语言基本通顺，用词基本准确，偶有语病
+- 6-9分：语言不够通顺，用词欠准确，语病较多
+- 0-5分：语言不通，错别字多，语病严重
+
+# 严重问题标注
+- 如果**错别字超过5个**，请在评语中标注"【错别字过多】"
+- 如果**语病严重影响阅读**，请在评语中标注"【语病严重】"
+
+# Output Format (JSON)
+{
+    "score": 0,
+    "max_score": 18,
+    "comments": "整体评价...",
+    "key_points": ["要点1", "要点2"],
+    "agent_name": "语言与文采专家"
+}
+"""
+    
+    async def evaluate(self, essay_text: str) -> ScoringReport:
+        """评估作文语言"""
+        user_message = f"""# 学生作文
+{essay_text}
+
+请严格按照你的职责，只评估语言与文采，输出 JSON 格式的评分报告。
+"""
+        
+        response = await self._call_llm(user_message)
+        return self._parse_response(response)
+    
+    async def _call_llm(self, message: str) -> str:
+        raise NotImplementedError("需要实现 LLM 调用逻辑")
+    
+    def _parse_response(self, response: str) -> ScoringReport:
+        try:
+            return json.loads(response)
+        except json.JSONDecodeError:
+            return {
+                "score": 0,
+                "max_score": self.max_score,
+                "comments": "解析失败",
+                "key_points": [],
+                "agent_name": self.name
+            }
+
+
+class ChiefJudgeAgent:
+    """主考官/仲裁者 Agent"""
+    
+    def __init__(self, llm_client):
+        self.llm_client = llm_client
+        self.name = "主考官"
+        
+    def get_system_prompt(self) -> str:
+        return """# Role
+你是阅卷组组长，负责汇总三位专家的评分，处理冲突，给出最终判决。
+
+# 协作规则
+
+## 规则1：一票否决权
+- 如果【内容专家】评语中出现"【一票否决】"标记（跑题或三观不正），无论其他两项多高，**总分不得超过30分**
+
+## 规则2：短板效应
+- 如果【语言专家】评语中出现"【错别字过多】"或"【语病严重】"，需要适当下调总分（建议下调3-5分）
+- 理由：语言差会严重影响阅读体验，即使内容好也难以传达
+
+## 规则3：冲突检测
+- 如果三位专家的分数差异过大（标准差 > 5），需要在 adjustment_reason 中说明原因
+- 例如：内容专家给高分但逻辑专家给低分，需要判断是"立意好但表达混乱"还是"专家误判"
+
+## 规则4：加权汇总
+- 正常情况：总分 = 内容分 + 结构分 + 语言分（满分60分）
+- 异常情况：根据上述规则调整
+
+# Input Data
+你会收到：
+1. 作文原文
+2. 作文题目和要求
+3. 三位专家的评分报告（JSON格式）
+
+# Task
+1. 检测是否触发一票否决或短板效应
+2. 计算最终得分
+3. 生成一份连贯的、给学生的综合评语
+
+# Output Format (JSON)
+{
+    "final_score": 0,
+    "max_score": 60,
+    "content_score": 0,
+    "structure_score": 0,
+    "expression_score": 0,
+    "adjustment_reason": "如果有调整，说明原因；如果无调整，填'无'",
+    "final_comments": "综合三位专家意见，给学生的完整评语..."
+}
+"""
+    
+    async def make_final_decision(
+        self,
+        essay_text: str,
+        prompt: EssayPrompt,
+        content_report: ScoringReport,
+        logic_report: ScoringReport,
+        expression_report: ScoringReport
+    ) -> FinalReport:
+        """做出最终判决"""
+        
+        user_message = f"""# 作文题目
+{prompt.title}
+
+# 题目要求
+{prompt.requirements}
+
+# 学生作文
+{essay_text}
+
+# 内容专家评分报告
+{json.dumps(content_report, ensure_ascii=False, indent=2)}
+
+# 结构专家评分报告
+{json.dumps(logic_report, ensure_ascii=False, indent=2)}
+
+# 语言专家评分报告
+{json.dumps(expression_report, ensure_ascii=False, indent=2)}
+
+请根据协作规则，综合三位专家的意见，给出最终评分和评语。
+"""
+        
+        response = await self._call_llm(user_message)
+        final_data = self._parse_response(response)
+        
+        # 添加详细报告
+        final_data["detailed_reports"] = {
+            "content": content_report,
+            "logic": logic_report,
+            "expression": expression_report
+        }
+        
+        return final_data
+    
+    async def _call_llm(self, message: str) -> str:
+        raise NotImplementedError("需要实现 LLM 调用逻辑")
+    
+    def _parse_response(self, response: str) -> Dict:
+        try:
+            return json.loads(response)
+        except json.JSONDecodeError:
+            return {
+                "final_score": 0,
+                "max_score": 60,
+                "content_score": 0,
+                "structure_score": 0,
+                "expression_score": 0,
+                "adjustment_reason": "解析失败",
+                "final_comments": "系统错误"
+            }
+
+
+class MultiAgentEssayScorer:
+    """多 Agent 作文评分系统主控制器"""
+    
+    def __init__(self, llm_client, llm_client_2=None, ocr_config: Optional[Dict] = None):
+        """
+        初始化多 Agent 评分系统
+        
+        Args:
+            llm_client: 主 LLM 客户端（用于三个专家和主考官1）
+            llm_client_2: 第二个 LLM 客户端（用于主考官2），如果为 None 则使用同一个客户端
+            ocr_config: OCR 配置，包含 vllm_url 和 model
+        """
+        self.content_agent = ContentAgent(llm_client)
+        self.logic_agent = LogicAgent(llm_client)
+        self.expression_agent = ExpressionAgent(llm_client)
+        self.chief_judge_1 = ChiefJudgeAgent(llm_client)
+        self.chief_judge_1.name = "主考官1"
+        
+        # 第二个主考官使用不同的 LLM 客户端
+        self.chief_judge_2 = ChiefJudgeAgent(llm_client_2 or llm_client)
+        self.chief_judge_2.name = "主考官2"
+        
+        # OCR Agent（可选）
+        self.ocr_agent = None
+        if ocr_config:
+            self.ocr_agent = OCRAgent(
+                vllm_url=ocr_config.get("vllm_url"),
+                model=ocr_config.get("model", "default-ocr-model")
+            )
+        
+    async def score_essay(
+        self,
+        essay_text: Optional[str] = None,
+        essay_image: Optional[Union[str, List[str]]] = None,
+        prompt: EssayPrompt = None,
+        enable_debate: bool = True,
+        debate_threshold: float = 5.0,
+        max_debate_rounds: int = 3
+    ) -> FinalReport:
+        """
+        评分主流程
+        
+        Args:
+            essay_text: 作文文本（如果提供图片则可为 None）
+            essay_image: 作文图片路径或路径列表（手写作文）
+            prompt: 作文题目
+            enable_debate: 是否启用双主考官辩论机制
+            debate_threshold: 触发辩论的分数差阈值（默认5分）
+            max_debate_rounds: 最大辩论轮次（默认3轮）
+        
+        Returns:
+            最终评分报告
+        """
+        
+        # 阶段零：OCR 识别（如果提供了图片）
+        ocr_result = None
+        if essay_image:
+            if not self.ocr_agent:
+                raise ValueError("未配置 OCR Agent，无法识别图片")
+            
+            print("📸 阶段零：OCR 识别手写作文...")
+            
+            if isinstance(essay_image, list):
+                ocr_result = await self.ocr_agent.recognize_from_multiple_images(essay_image)
+            else:
+                ocr_result = await self.ocr_agent.recognize_from_file(essay_image)
+            
+            if ocr_result["error"]:
+                print(f"  ❌ OCR 识别失败: {ocr_result['error']}")
+                raise ValueError(f"OCR 识别失败: {ocr_result['error']}")
+            
+            essay_text = ocr_result["text"]
+            print(f"  ✓ OCR 识别完成，识别字数：{len(essay_text)} 字")
+        
+        if not essay_text:
+            raise ValueError("必须提供 essay_text 或 essay_image")
+        
+        # 阶段一：独立初评（并行）
+        print("\n🔍 阶段一：三位专家独立评分中...")
+        content_report, logic_report, expression_report = await asyncio.gather(
+            self.content_agent.evaluate(essay_text, prompt),
+            self.logic_agent.evaluate(essay_text, prompt),
+            self.expression_agent.evaluate(essay_text)
+        )
+        
+        print(f"  ✓ 内容专家：{content_report['score']}/{content_report['max_score']}分")
+        print(f"  ✓ 结构专家：{logic_report['score']}/{logic_report['max_score']}分")
+        print(f"  ✓ 语言专家：{expression_report['score']}/{expression_report['max_score']}分")
+        
+        # 阶段二：双主考官评分与辩论
+        if enable_debate:
+            print("\n⚖️  阶段二：双主考官独立裁决与辩论...")
+            final_report = await self._debate_round(
+                essay_text, prompt, content_report, logic_report, expression_report,
+                debate_threshold, max_debate_rounds
+            )
+        else:
+            # 不启用辩论，使用主考官1单独裁决
+            print("\n⚖️  阶段二：主考官综合裁决中...")
+            final_report = await self.chief_judge_1.make_final_decision(
+                essay_text, prompt, content_report, logic_report, expression_report
+            )
+        
+        # 添加 OCR 信息到报告
+        if ocr_result:
+            final_report["ocr_result"] = {
+                "recognized_text": essay_text,
+                "word_count": len(essay_text)
+            }
+        
+        print(f"  ✓ 最终得分：{final_report['final_score']}/{final_report['max_score']}分")
+        
+        return final_report
+    
+    async def _debate_round(
+        self,
+        essay_text: str,
+        prompt: EssayPrompt,
+        content_report: ScoringReport,
+        logic_report: ScoringReport,
+        expression_report: ScoringReport,
+        debate_threshold: float = 5.0,
+        max_rounds: int = 3
+    ) -> FinalReport:
+        """
+        双主考官辩论机制
+        
+        流程：
+        1. 两位主考官独立评分
+        2. 如果分差 > threshold，进行辩论
+        3. 辩论后重新评分，直到达成一致或达到最大轮次
+        
+        Args:
+            essay_text: 作文文本
+            prompt: 作文题目
+            content_report: 内容专家报告
+            logic_report: 结构专家报告
+            expression_report: 语言专家报告
+            debate_threshold: 触发辩论的分数差阈值
+            max_rounds: 最大辩论轮次
+        
+        Returns:
+            最终评分报告
+        """
+        
+        # 第一轮：两位主考官独立评分
+        print("  📋 主考官1和主考官2独立评分中...")
+        judge1_report, judge2_report = await asyncio.gather(
+            self.chief_judge_1.make_final_decision(
+                essay_text, prompt, content_report, logic_report, expression_report
+            ),
+            self.chief_judge_2.make_final_decision(
+                essay_text, prompt, content_report, logic_report, expression_report
+            )
+        )
+        
+        score1 = judge1_report['final_score']
+        score2 = judge2_report['final_score']
+        score_diff = abs(score1 - score2)
+        
+        print(f"  • 主考官1评分：{score1}分")
+        print(f"  • 主考官2评分：{score2}分")
+        print(f"  • 分数差异：{score_diff}分")
+        
+        # 如果分差小于阈值，直接取平均
+        if score_diff <= debate_threshold:
+            print(f"  ✓ 分数差异在阈值内（≤{debate_threshold}分），无需辩论")
+            return self._merge_judge_reports(judge1_report, judge2_report, content_report, logic_report, expression_report)
+        
+        # 开始辩论
+        print(f"\n  🗣️  分数差异超过{debate_threshold}分，启动辩论机制...")
+        
+        debate_history = []
+        current_round = 0
+        
+        while current_round < max_rounds and score_diff > debate_threshold:
+            current_round += 1
+            print(f"\n  💬 第 {current_round} 轮辩论：")
+            
+            # 构建辩论 prompt
+            debate_prompt_1 = self._build_debate_prompt(
+                essay_text, prompt, content_report, logic_report, expression_report,
+                judge1_report, judge2_report, debate_history, is_judge_1=True
+            )
+            
+            debate_prompt_2 = self._build_debate_prompt(
+                essay_text, prompt, content_report, logic_report, expression_report,
+                judge1_report, judge2_report, debate_history, is_judge_1=False
+            )
+            
+            # 两位主考官重新评分
+            judge1_report, judge2_report = await asyncio.gather(
+                self._judge_with_debate(self.chief_judge_1, debate_prompt_1),
+                self._judge_with_debate(self.chief_judge_2, debate_prompt_2)
+            )
+            
+            score1 = judge1_report['final_score']
+            score2 = judge2_report['final_score']
+            score_diff = abs(score1 - score2)
+            
+            print(f"    • 主考官1调整后：{score1}分")
+            print(f"    • 主考官2调整后：{score2}分")
+            print(f"    • 新的分数差异：{score_diff}分")
+            
+            # 记录辩论历史
+            debate_history.append({
+                "round": current_round,
+                "judge1_score": score1,
+                "judge2_score": score2,
+                "score_diff": score_diff
+            })
+            
+            if score_diff <= debate_threshold:
+                print(f"  ✓ 达成一致！分数差异降至{score_diff}分")
+                break
+        
+        if score_diff > debate_threshold:
+            print(f"  ⚠️  经过{max_rounds}轮辩论仍未完全一致，取两者平均值")
+        
+        # 合并两位主考官的意见
+        final_report = self._merge_judge_reports(
+            judge1_report, judge2_report, content_report, logic_report, expression_report,
+            debate_history
+        )
+        
+        return final_report
+    
+    def _build_debate_prompt(
+        self,
+        essay_text: str,
+        prompt: EssayPrompt,
+        content_report: ScoringReport,
+        logic_report: ScoringReport,
+        expression_report: ScoringReport,
+        judge1_report: FinalReport,
+        judge2_report: FinalReport,
+        debate_history: list,
+        is_judge_1: bool
+    ) -> str:
+        """构建辩论 prompt"""
+        
+        my_report = judge1_report if is_judge_1 else judge2_report
+        other_report = judge2_report if is_judge_1 else judge1_report
+        my_name = "主考官1" if is_judge_1 else "主考官2"
+        other_name = "主考官2" if is_judge_1 else "主考官1"
+        
+        debate_prompt = f"""# 辩论情况说明
+
+你是{my_name}，你之前给出的评分是 {my_report['final_score']} 分。
+{other_name}给出的评分是 {other_report['final_score']} 分。
+分数差异为 {abs(my_report['final_score'] - other_report['final_score'])} 分。
+
+## {other_name}的评分理由
+{other_report['final_comments']}
+
+## {other_name}的调整说明
+{other_report['adjustment_reason']}
+
+## 辩论历史
+"""
+        
+        if debate_history:
+            for record in debate_history:
+                debate_prompt += f"第{record['round']}轮：主考官1={record['judge1_score']}分，主考官2={record['judge2_score']}分，差异={record['score_diff']}分\n"
+        else:
+            debate_prompt += "这是第一轮辩论\n"
+        
+        debate_prompt += f"""
+
+# 辩论任务
+
+请你：
+1. 仔细阅读{other_name}的评分理由
+2. 重新审视作文原文和三位专家的评分
+3. 思考你们的分歧点在哪里
+4. 如果{other_name}的理由更充分，请调整你的评分；如果你坚持己见，请在 adjustment_reason 中说明理由
+5. 给出新的评分和评语
+
+# 作文题目
+{prompt.title}
+
+# 题目要求
+{prompt.requirements}
+
+# 学生作文
+{essay_text}
+
+# 三位专家的评分
+- 内容专家：{content_report['score']}/{content_report['max_score']}分 - {content_report['comments']}
+- 结构专家：{logic_report['score']}/{logic_report['max_score']}分 - {logic_report['comments']}
+- 语言专家：{expression_report['score']}/{expression_report['max_score']}分 - {expression_report['comments']}
+
+请重新评分，输出 JSON 格式。
+"""
+        
+        return debate_prompt
+    
+    async def _judge_with_debate(self, judge: ChiefJudgeAgent, debate_prompt: str) -> FinalReport:
+        """主考官在辩论中重新评分"""
+        response = await judge._call_llm(debate_prompt)
+        return judge._parse_response(response)
+    
+    def _merge_judge_reports(
+        self,
+        judge1_report: FinalReport,
+        judge2_report: FinalReport,
+        content_report: ScoringReport,
+        logic_report: ScoringReport,
+        expression_report: ScoringReport,
+        debate_history: list = None
+    ) -> FinalReport:
+        """合并两位主考官的评分报告"""
+        
+        # 取平均分
+        final_score = round((judge1_report['final_score'] + judge2_report['final_score']) / 2, 1)
+        
+        # 合并调整说明
+        adjustment_parts = []
+        if judge1_report['adjustment_reason'] != '无':
+            adjustment_parts.append(f"【主考官1】{judge1_report['adjustment_reason']}")
+        if judge2_report['adjustment_reason'] != '无':
+            adjustment_parts.append(f"【主考官2】{judge2_report['adjustment_reason']}")
+        
+        if debate_history:
+            adjustment_parts.append(f"【辩论过程】经过{len(debate_history)}轮辩论，两位主考官最终评分分别为{judge1_report['final_score']}分和{judge2_report['final_score']}分，取平均值{final_score}分")
+        
+        adjustment_reason = "\n".join(adjustment_parts) if adjustment_parts else "两位主考官意见一致"
+        
+        # 合并评语
+        final_comments = f"""【主考官1评语】
+{judge1_report['final_comments']}
+
+【主考官2评语】
+{judge2_report['final_comments']}
+
+【综合意见】
+经过两位主考官的独立评审{f'和{len(debate_history)}轮辩论' if debate_history else ''}，最终得分为 {final_score} 分。两位主考官的评价基本一致，建议学生综合参考以上意见进行改进。
+"""
+        
+        return {
+            "final_score": final_score,
+            "max_score": 60,
+            "content_score": content_report['score'],
+            "structure_score": logic_report['score'],
+            "expression_score": expression_report['score'],
+            "adjustment_reason": adjustment_reason,
+            "final_comments": final_comments,
+            "detailed_reports": {
+                "content": content_report,
+                "logic": logic_report,
+                "expression": expression_report,
+                "judge1": judge1_report,
+                "judge2": judge2_report
+            },
+            "debate_history": debate_history or []
+        }
+
+
+# 使用示例
+async def main():
+    """使用示例"""
+    
+    # 初始化 LLM 客户端（需要根据实际情况实现）
+    llm_client = None  # 替换为实际的 LLM 客户端
+    
+    # 创建评分系统
+    scorer = MultiAgentEssayScorer(llm_client)
+    
+    # 准备作文题目
+    essay_prompt = EssayPrompt(
+        title="以'成长'为话题，写一篇不少于800字的作文",
+        requirements="立意自定，文体不限（诗歌除外），题目自拟",
+        word_limit=800
+    )
+    
+    # 学生作文
+    essay_text = """
+    成长的足迹
+    
+    成长是一个漫长而又充满挑战的过程...
+    （此处省略作文内容）
+    """
+    
+    # 执行评分
+    result = await scorer.score_essay(
+        essay_text=essay_text,
+        prompt=essay_prompt,
+        enable_debate=False  # 是否启用辩论机制
+    )
+    
+    # 输出结果
+    print("\n" + "="*50)
+    print("📊 最终评分报告")
+    print("="*50)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,112 @@
+
+data_source:
+  minio:
+    #endpoint: "172.16.50.167:9000"
+    endpoint: "192.168.1.210:9000"
+    access_key: "admin"
+    secret_key: "password123"
+    secure: false
+    bucket_name: "exam"
+  method: "minio"  #"folder" or "minio"
+
+# 多 Agent 作文评分系统配置文件
+# LLM 配置
+llm:
+  # 主 LLM（用于三个专家和主考官1）
+  primary:
+    provider: "vllm"  # 可选: vllm, openai, qwen, local
+    base_url: "http://192.168.1.210:9006"  # vLLM 服务地址
+    model: ""  # 模型名称
+    temperature: 0.7
+    timeout: 120  # 超时时间（秒）
+    max_new_tokens: 6000  # 最大生成 token 数
+    top_k: 15
+    top_p: 0.95
+    num_beams: 1
+    repetition_penalty: 1.0
+  
+  # 第二个 LLM（用于主考官2，实现双主考官辩论）
+  secondary:
+    provider: "vllm"  # 可以使用不同的提供商或模型
+    base_url: "http://192.168.1.212:9401"  # 可以是不同的服务
+    model: ""  # 可以使用不同的模型
+    temperature: 0.7
+    timeout: 120
+    max_new_tokens: 6000
+    top_k: 15
+    top_p: 0.95
+    num_beams: 1
+    repetition_penalty: 1.0
+    enabled: true  # 是否启用第二个主考官
+  
+  # OpenAI 配置示例（如果需要）
+  # primary:
+  #   provider: "openai"
+  #   api_key: "sk-your-api-key-here"
+  #   model: "gpt-4"
+  #   base_url: null
+  #   temperature: 0.7
+
+# OCR 配置（用于识别手写作文）
+ocr:
+  enabled: true
+  vllm_url: "http://192.168.1.212:10020/v1/chat/completions"  # OCR 服务地址（可以是独立的 OCR 服务）
+  model: ""  # OCR 模型名称
+  timeout: 20  # 超时时间（秒）
+
+method: "folder"  
+
+# Agent 配置
+agents:
+  content:
+    name: "内容与立意专家"
+    max_score: 24
+    enabled: true
+  
+  logic:
+    name: "逻辑与结构专家"
+    max_score: 18
+    enabled: true
+  
+  expression:
+    name: "语言与文采专家"
+    max_score: 18
+    enabled: true
+  
+  chief_judge:
+    name: "主考官"
+    enabled: true
+
+target_word: 700
+# 协作规则配置
+collaboration:
+  # 一票否决阈值
+  veto_max_score: 25
+  
+  # 短板效应扣分
+  language_penalty: 3  # 语言问题扣分
+  
+  # 双主考官辩论机制
+  enable_debate: true  # 是否启用双主考官辩论
+  debate_threshold: 10.0  # 触发辩论的分数差阈值（分）
+  max_debate_rounds: 1  # 最大辩论轮次
+
+# 评分标准配置
+scoring:
+  total_score: 50
+  
+  # 各维度权重（如果需要加权）
+  weights:
+    content: 1.0
+    logic: 1.0
+    expression: 1.0
+
+# 日志配置
+logging:
+  level: "INFO"
+  file: "essay_scoring.log"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+out_dir:
+  ocr_dir: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/chinese_essay/test/ocr_result"
+  grade_dir: "/data/weidu_new/code_25/0703/dfjg_chinese_rec_v1/Template/chinese_essay/test/grade_result"
